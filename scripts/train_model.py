@@ -4,8 +4,12 @@ Reproducible replacement for the original ID/X notebook's model on the
 synthetic dataset (the original `loan_data_2007_2014.csv` is not redistributable).
 
 - Split: stratified 80/20 train/test (random_state=42)
+- Baseline: DummyClassifier (most_frequent) for reference
 - Model: scikit-learn Pipeline (OneHot + StandardScaler + LogisticRegression, class_weight=balanced)
+- Validation: 5-fold stratified cross-validation ROC-AUC on train
 - Metrics: ROC-AUC, KS, precision/recall/F1, confusion matrix, PR-AUC
+- Calibration: Brier score + reliability curve
+- Threshold sensitivity and hypothetical business cost analysis
 - Outputs: metrics.json, plots (ROC, PR, confusion, calibration), model artifact
 """
 from __future__ import annotations
@@ -16,12 +20,14 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.calibration import calibration_curve
 from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score,
-                             precision_score, recall_score, roc_auc_score, roc_curve)
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import (average_precision_score, brier_score_loss, confusion_matrix,
+                             f1_score, precision_score, recall_score, roc_auc_score, roc_curve)
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -35,11 +41,13 @@ NUM = ["loan_amnt", "int_rate", "emp_length_years", "annual_inc", "dti",
        "delinq_2yrs", "open_acc", "revol_util", "loan_to_income"]
 TARGET = "bad_flag"
 
+# Hypothetical business cost assumptions (per loan, synthetic illustration only).
+COST_FN = 5.0   # approving a loan that defaults: lost principal proxy
+COST_FP = 1.0   # rejecting a good applicant: lost margin / opportunity cost
 
 def ks_stat(y_true, y_proba) -> float:
     fpr, tpr, _ = roc_curve(y_true, y_proba)
     return float(np.max(tpr - fpr))
-
 
 def build_pipeline() -> Pipeline:
     pre = ColumnTransformer([
@@ -48,7 +56,6 @@ def build_pipeline() -> Pipeline:
     ])
     clf = LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42)
     return Pipeline([("pre", pre), ("clf", clf)])
-
 
 def main() -> dict:
     df = pd.read_csv(DATA)
@@ -60,6 +67,35 @@ def main() -> dict:
     proba = model.predict_proba(X_test)[:, 1]
     pred = (proba >= 0.5).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_test, pred).ravel()
+
+    # Baseline + cross-validation (train set only; no test leakage)
+    baseline = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
+    baseline_auc = float(roc_auc_score(y_test, baseline.predict_proba(X_test)[:, 1]))
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    cv_auc = cross_val_score(build_pipeline(), X_train, y_train, cv=cv, scoring="roc_auc")
+
+    # Calibration
+    frac_pos, mean_pred = calibration_curve(y_test, proba, n_bins=8, strategy="quantile")
+    brier = float(brier_score_loss(y_test, proba))
+
+    # Threshold sensitivity + hypothetical business cost
+    thresholds = [round(t, 2) for t in np.arange(0.1, 0.91, 0.05)]
+    rows = []
+    for t in thresholds:
+        p = (proba >= t).astype(int)
+        c_tn, c_fp, c_fn, c_tp = confusion_matrix(y_test, p).ravel()
+        cost = c_fn * COST_FN + c_fp * COST_FP
+        rows.append({
+            "threshold": t, "tp": int(c_tp), "fp": int(c_fp), "fn": int(c_fn), "tn": int(c_tn),
+            "precision": float(precision_score(y_test, p, zero_division=0)),
+            "recall": float(recall_score(y_test, p, zero_division=0)),
+            "f1": float(f1_score(y_test, p, zero_division=0)),
+            "approval_rate": float(1 - p.mean()),
+            "hypothetical_cost": float(cost),
+        })
+    thr = pd.DataFrame(rows)
+    best = thr.loc[thr["hypothetical_cost"].idxmin()].to_dict()
+    thr.to_csv(ART / "threshold_sensitivity.csv", index=False)
 
     metrics = {
         "n_total": int(len(df)),
@@ -73,23 +109,25 @@ def main() -> dict:
         "recall_at_0.5": float(recall_score(y_test, pred, zero_division=0)),
         "f1_at_0.5": float(f1_score(y_test, pred, zero_division=0)),
         "confusion_matrix": {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)},
+        "baseline_dummy_roc_auc": baseline_auc,
+        "cv_5fold_roc_auc_mean": float(cv_auc.mean()),
+        "cv_5fold_roc_auc_std": float(cv_auc.std()),
+        "brier_score": brier,
+        "cost_assumptions": {"cost_false_negative": COST_FN, "cost_false_positive": COST_FP},
+        "best_threshold_by_cost": best,
         "model": "LogisticRegression (class_weight=balanced)",
         "dataset": "synthetic (seed=42) — NOT real borrower data",
     }
 
-    # Coefficients for business interpretation (top positive/negative on scaled numeric + one-hot)
     names = model.named_steps["pre"].get_feature_names_out()
     coefs = model.named_steps["clf"].coef_[0]
     imp = sorted(zip(names, coefs), key=lambda t: t[1], reverse=True)
     metrics["top_risk_drivers"] = [{"feature": n, "coef": round(float(c), 3)} for n, c in imp[:8]]
     metrics["top_protective_drivers"] = [{"feature": n, "coef": round(float(c), 3)} for n, c in imp[-5:]]
 
-    # Save artifacts
     joblib.dump(model, ART / "credit_risk_model.joblib")
-    (ART / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     pd.DataFrame({"y_true": y_test, "y_proba": proba}).to_csv(ART / "test_predictions.csv", index=False)
 
-    # Plots
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -116,7 +154,7 @@ def main() -> dict:
 
     fig, ax = plt.subplots(figsize=(5, 4.4), dpi=130)
     cm = np.array([[tn, fp], [fn, tp]])
-    im = ax.imshow(cm, cmap="Greens")
+    ax.imshow(cm, cmap="Greens")
     for i in range(2):
         for j in range(2):
             ax.text(j, i, f"{cm[i, j]:,}", ha="center", va="center", color=INK, fontsize=13)
@@ -124,7 +162,14 @@ def main() -> dict:
     ax.set_title("Confusion matrix @ 0.5", color=INK)
     fig.tight_layout(); fig.savefig(ART / "confusion_matrix.png"); plt.close(fig)
 
-    # Risk band table
+    fig, ax = plt.subplots(figsize=(6, 4.6), dpi=130)
+    ax.plot(mean_pred, frac_pos, "o-", color=GREEN, lw=2, label=f"Model (Brier={brier:.3f})")
+    ax.plot([0, 1], [0, 1], ls="--", color=MUTED, lw=1, label="Perfect calibration")
+    ax.set_xlabel("Mean predicted bad probability"); ax.set_ylabel("Observed bad rate")
+    ax.set_title("Calibration curve (quantile bins)", color=INK)
+    ax.legend(loc="upper left", frameon=False); ax.grid(alpha=.2)
+    fig.tight_layout(); fig.savefig(ART / "calibration_curve.png"); plt.close(fig)
+
     bands = pd.cut(proba, bins=[0, 0.2, 0.4, 0.6, 0.8, 1.0], labels=["<20%", "20-40%", "40-60%", "60-80%", "80%+"])
     band_df = pd.DataFrame({"band": bands, "bad": y_test.values, "proba": proba})
     band_tbl = band_df.groupby("band", observed=False).agg(loans=("bad", "size"), bad_rate=("bad", "mean"), avg_score=("proba", "mean")).reset_index()
@@ -135,7 +180,8 @@ def main() -> dict:
     (ART / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     return metrics
 
-
 if __name__ == "__main__":
     m = main()
-    print(json.dumps({k: m[k] for k in ["roc_auc", "ks", "pr_auc", "precision_at_0.5", "recall_at_0.5", "f1_at_0.5", "confusion_matrix"]}, indent=2))
+    print(json.dumps({k: m[k] for k in ["roc_auc", "ks", "pr_auc", "precision_at_0.5", "recall_at_0.5", "f1_at_0.5",
+                                        "confusion_matrix", "baseline_dummy_roc_auc", "cv_5fold_roc_auc_mean",
+                                        "cv_5fold_roc_auc_std", "brier_score", "best_threshold_by_cost"]}, indent=2))

@@ -15,6 +15,26 @@
     "fn": 83,
     "tp": 143
   },
+  "baseline_dummy_roc_auc": 0.5,
+  "cv_5fold_roc_auc_mean": 0.6803643762465418,
+  "cv_5fold_roc_auc_std": 0.010276921712604203,
+  "brier_score": 0.21862784931991783,
+  "cost_assumptions": {
+    "cost_false_negative": 5.0,
+    "cost_false_positive": 1.0
+  },
+  "best_threshold_by_cost": {
+    "threshold": 0.6,
+    "tp": 100.0,
+    "fp": 225.0,
+    "fn": 126.0,
+    "tn": 1149.0,
+    "precision": 0.3076923076923077,
+    "recall": 0.4424778761061947,
+    "f1": 0.3629764065335753,
+    "approval_rate": 0.796875,
+    "hypothetical_cost": 855.0
+  },
   "model": "LogisticRegression (class_weight=balanced)",
   "dataset": "synthetic (seed=42) \u2014 NOT real borrower data",
   "top_risk_drivers": [

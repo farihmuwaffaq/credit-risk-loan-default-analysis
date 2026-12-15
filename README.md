@@ -71,9 +71,22 @@ python scripts/predict.py             # print an example scored application
 | PR-AUC | 0.317 |
 | Precision @ 0.5 | 0.233 |
 | Recall @ 0.5 | 0.633 |
-| Confusion matrix (0.5 cutoff) | TN=902, FP=466, FN=83, TP=143 |
+| F1 @ 0.5 | 0.340 |
+| Confusion matrix (0.5 cutoff) | TN=902, FP=472, FN=83, TP=143 |
+| Baseline (most-frequent) ROC-AUC | 0.500 |
+| 5-fold CV ROC-AUC (train) | 0.680 ± 0.010 |
+| Brier score (calibration) | 0.219 |
+| Best threshold by hypothetical cost (FN=5x FP) | 0.60 → cost 855, precision 0.308, recall 0.442 |
 
-## Business interpretation
+## Threshold trade-offs and business interpretation
+
+At the default 0.5 cutoff with `class_weight=balanced`, the model catches ~63% of
+bad loans at low precision (0.23): almost half of flagged applications are
+false positives. Raising the threshold to 0.60 minimises a hypothetical cost of
+FN=5, FP=1 per loan, approving ~80% of applicants. Every threshold is a
+trade-off between missed defaults (false negatives) and rejected good
+applicants (false positives); `artifacts/threshold_sensitivity.csv` documents
+precision, recall, F1, approval rate, and cost for each cutoff.
 
 Top risk drivers (logistic-regression coefficients):
 
@@ -90,6 +103,21 @@ Protective drivers: `grade A/B`, `36-month term`, longer employment history.
 
 `bad_flag = 1` mirrors the original ID/X notebook definition: a loan is bad if it
 is charged off, defaulted, or 31+ days late.
+
+## Limitations and responsible use
+
+- **Synthetic data**: the dataset is generated for demonstration; the metrics do
+  not describe any real lending portfolio or the original ID/X data.
+- **Logistic regression simplicity**: chosen for transparency; a production
+  lending model would require stronger validation, feature engineering, and
+  regulatory review.
+- **Not for real lending decisions**: use this repository to demonstrate
+  workflow reproducibility and evaluation methodology only.
+- **Class imbalance**: bad rate ~14%; precision at 0.5 is low, so any automated
+  cutoff would need human review.
+- **Original notebook preserved**: `Final Task_PBI_IDX_Farih Muwaffaq.ipynb`
+  remains untouched as the historical internship artifact; the scripts are a
+  separate reconstructed synthetic demonstration.
 
 ## License
 
